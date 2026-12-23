@@ -120,7 +120,7 @@ dialog .row{margin-top:16px}
 <li><b>Curinga:</b> vale qualquer peça e pode mudar de lugar na mesa, mas não volta para a mão.</li>
 <li><b>Sem jogada:</b> compre uma peça e a vez passa.</li>
 <li><b>Pontos:</b> quem perde desconta o que sobrou na mão (curinga vale 30) e quem vence recebe essa soma.</li>
-<li><b>Dica:</b> na sua vez, o botão Dica procura uma jogada, mostra como fica e pode montar para você. Depois de usar, ele volta a valer 4 jogadas suas adiante.</li>
+<li><b>Dica:</b> na sua vez, o botão Dica procura uma jogada, mostra como fica e pode montar para você. Depois de mostrar uma jogada, ele volta a valer 4 jogadas suas adiante. Se não achar jogada, não conta.</li>
 </ul><p><b>Para mover peças:</b> toque em uma ou mais para marcar. Depois toque em “Novo jogo” ou no jogo da mesa que vai recebê-las.</p><div class="row"><button class="go" data-close>Entendi</button></div></template>
 
 <script id="engine">
@@ -403,7 +403,6 @@ function hintWait(){
 // Dica: usa o mesmo raciocínio do computador, partindo da mesa do início da vez.
 $('hint').onclick=()=>{
   if(!mine()||hintWait())return;
-  asked={code,round:st.round,rev:st.rev};if(!solo)mem.set('hint',JSON.stringify(asked));
   const n=bot(st);
   if(n.last.did!=='play'){
     let extra='';
@@ -413,6 +412,8 @@ $('hint').onclick=()=>{
     }
     return dialog(`<h2>Não achei jogada</h2>${extra}<p>${st.pool.length?'Minha sugestão é comprar uma peça.':'Não há mais peças para comprar. Minha sugestão é passar a vez.'}</p><div class="row"><button class="go" data-close>Entendi</button></div>`);
   }
+  // Só conta para o limite quando há jogada para mostrar.
+  asked={code,round:st.round,rev:st.rev};if(!solo)mem.set('hint',JSON.stringify(asked));
   const old=new Set(st.table.map(key)),was=new Set(st.table.flat()),diff=n.table.filter(x=>!old.has(key(x))),k=n.last.tiles.length;
   plan={rev:st.rev,table:n.table,tiles:n.last.tiles};
   dialog(`<h2>Dá para baixar ${k} ${k>1?'peças':'peça'}</h2><p>${diff.some(x=>x.some(i=>was.has(i)))?'A mesa ficaria com estes jogos novos ou modificados.':diff.length>1?'Você pode montar estes jogos.':'Você pode montar este jogo.'} As peças verdes saem da sua mão.</p><div class="tips">${diff.map(x=>`<div class="set">${x.map(i=>tile(i,was.has(i)?'':'new','div')).join('')}</div>`).join('')}</div>${fromHand().length?'<p>Se eu montar, o que você já mexeu nesta vez será refeito.</p>':''}<div class="row"><button class="go" data-build>Montar para mim</button><button data-self>Só destacar as peças</button></div>`);
