@@ -226,6 +226,7 @@ function bot(s){
 
 <script id="net">
 // Onde a partida fica guardada. Todos os modos têm: game(cb), seats(cb), setGame, setSeat, delSeat, stop.
+// Os modos online também têm live(cb) e setLive: a jogada em andamento, vista pelos outros na hora.
 const late=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Error('tempo')),ms))]);
 function localStore(){
   let g,s=[],cg=()=>{},cs=()=>{};
@@ -234,10 +235,11 @@ function localStore(){
 async function claudeStore(code,fail){
   const db=await late(claude.use('db'),15000).catch(()=>null);
   if(!db)throw Error('login');
-  const G=db.doc('games/'+code),S=db.collection('seats'),off=[];
+  const G=db.doc('games/'+code),L=db.doc('live/'+code),S=db.collection('seats'),off=[];
   return{
     game(f){off.push(G.onSnapshot(s=>{if(s.exists)f(JSON.parse(s.data().json));else if(!s.metadata.fromCache)f(null)},fail))},
     seats(f){off.push(S.where('code','==',code).onSnapshot(q=>f(q.docs.map(d=>d.data())),fail))},
+    live(f){off.push(L.onSnapshot(s=>s.exists&&f(JSON.parse(s.data().json)),()=>{}))},setLive:v=>late(L.set({json:JSON.stringify(v)}),12000),
     setGame:v=>late(G.set({json:JSON.stringify(v)}),12000),
     setSeat:v=>late(S.doc(code+'-'+v.pid).set({...v,code}),12000),
     delSeat:p=>late(S.doc(code+'-'+p).delete(),12000),
@@ -252,7 +254,7 @@ async function webStore(code,fail){
   const k=await crypto.subtle.importKey('raw',bits.slice(0,32),'AES-GCM',false,['encrypt','decrypt']);
   const base='rkfam/'+[...bits.slice(32)].map(b=>b.toString(16).padStart(2,'0')).join('')+'/';
   const c=mqtt.connect(BROKER,{reconnectPeriod:2000,connectTimeout:10000,keepalive:20,resubscribe:false});
-  let cg=()=>{},cs=()=>{},seen=false,dead=false,away=0;const seats={},topics=[];
+  let cg=()=>{},cs=()=>{},cl=()=>{},seen=false,dead=false,away=0;const seats={},topics=[];
   const listen=(t,then)=>{topics.push(t);c.subscribe(base+t,{qos:1},then)};
   // O celular corta a conexão quando a pessoa sai para outro app. Ao voltar, abre uma nova na hora.
   const wake=()=>{if(dead)return;if(document.hidden){away=Date.now();return}if(away&&Date.now()-away>3000){away=0;c.end(true,()=>dead||c.reconnect())}};
@@ -261,7 +263,7 @@ async function webStore(code,fail){
   c.on('message',async(topic,buf)=>{
     const at=topic.slice(base.length);let v=null;
     if(buf.length)try{const b=new Uint8Array(buf);v=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12)},k,b.slice(12))))}catch{return}
-    if(at==='g'){if(v){seen=true;cg(v)}}else{if(v)seats[at]=v;else delete seats[at];cs(Object.values(seats))}
+    if(at==='g'){if(v){seen=true;cg(v)}}else if(at==='l'){if(v)cl(v)}else{if(v)seats[at]=v;else delete seats[at];cs(Object.values(seats))}
   });
   c.on('close',()=>fail({code:'offline'}));c.on('connect',()=>{fail(null);topics.forEach(t=>c.subscribe(base+t,{qos:1}))});
   try{await late(new Promise(ok=>c.once('connect',ok)),15000)}catch(e){c.end(true);throw e}
@@ -270,7 +272,7 @@ async function webStore(code,fail){
     if(v){const iv=crypto.getRandomValues(new Uint8Array(12)),ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},k,enc.encode(JSON.stringify(v))));body=new Uint8Array(12+ct.length);body.set(iv);body.set(ct,12);body=mqtt.Buffer?mqtt.Buffer.from(body):body}
     await late(c.publishAsync(base+at,body,{qos:1,retain:true}),12000);
   };
-  return{game(f){cg=f;listen('g',()=>setTimeout(()=>seen||dead||f(null),4000))},seats(f){cs=f;listen('s/+')},
+  return{game(f){cg=f;listen('g',()=>setTimeout(()=>seen||dead||f(null),4000))},seats(f){cs=f;listen('s/+')},live(f){cl=f;listen('l')},setLive:v=>put('l',v),
     setGame:v=>put('g',v),setSeat:v=>put('s/'+v.pid,v),delSeat:p=>put('s/'+p,null),stop(){dead=true;document.removeEventListener('visibilitychange',wake);removeEventListener('pageshow',back);c.end(true)}};
 }
 </script>
@@ -282,7 +284,7 @@ const mem={get(k){try{return localStorage.getItem('rk-'+k)}catch{return null}},s
 const inClaude=!!window.claude?.use,ABC='ABCDEFGHJKLMNPQRSTUVWXYZ';
 const rnd=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>ABC[b%24]).join('');
 let pid=mem.get('pid');if(!pid)mem.set('pid',pid=rnd(10));
-let st=null,store=null,seats=[],me=-1,draft=null,hist=[],sel=[],sorted=mem.get('sort')||'cor',busy=false,solo=false,tips=[],plan=null,asked=null,code='',botT=0,shown=0,askedSeat=false,isHost=false,offline=false;
+let st=null,store=null,seats=[],me=-1,draft=null,hist=[],sel=[],sorted=mem.get('sort')||'cor',busy=false,solo=false,tips=[],plan=null,asked=null,liveMsg=null,liveSent='',liveBusy=false,code='',botT=0,shown=0,askedSeat=false,isHost=false,offline=false;
 const joker='<svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17" fill="#7b2a8c"/><circle cx="14" cy="16" r="3" fill="#fff6e2"/><circle cx="26" cy="16" r="3" fill="#fff6e2"/><path d="M10 23q10 13 20 0z" fill="#fff6e2"/></svg>';
 const COL=['vermelho','azul','preto','laranja'];
 const tile=(i,cls='',tag='button')=>`<${tag} class="tile k${col(i)} ${cls}" data-t="${i}" aria-pressed="${sel.includes(i)}" aria-label="${isJ(i)?'Curinga':num(i)+' '+COL[col(i)]}">${isJ(i)?joker:num(i)+'<i></i>'}</${tag}>`;
@@ -296,10 +298,28 @@ let ac;addEventListener('click',()=>{try{ac=ac||new(window.AudioContext||window.
 function beep(){if(ac?.state==='running')try{[523,784].forEach((f,i)=>{const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime+i*.14;o.frequency.value=f;g.gain.setValueAtTime(.12,t);g.gain.exponentialRampToValueAtTime(.001,t+.3);o.connect(g).connect(ac.destination);o.start(t);o.stop(t+.3)})}catch{}}
 const why=e=>e?.message==='login'?'Não consegui abrir a sala. Entre na sua conta do Claude e abra o link de novo.':inClaude&&e?.code==='invalid_argument'?'Seu acesso é só de leitura. Peça a quem convidou para dar acesso de Editor.':'Sem conexão com a sala. Confira a internet e tente de novo.';
 
-async function open(c,s){store?.stop();store=null;st=null;seats=[];me=-1;askedSeat=false;shown=0;draft=null;offline=false;code=c;solo=s;try{asked=s?null:JSON.parse(mem.get('hint'))}catch{asked=null}
+async function open(c,s){store?.stop();store=null;st=null;seats=[];me=-1;askedSeat=false;shown=0;draft=null;offline=false;liveMsg=null;liveSent='';code=c;solo=s;try{asked=s?null:JSON.parse(mem.get('hint'))}catch{asked=null}
   const fail=e=>{if(!e){offline=false}else if(e.code==='offline')offline=true;else return toast(why(e),9000);if(st)render()};
   store=s?localStore():await(inClaude?claudeStore:webStore)(c,fail)}
-function attach(){store.game(onGame);store.seats(v=>{seats=v.filter(x=>x&&x.pid&&x.name).sort((a,b)=>a.at-b.at);if(!st||st.phase==='lobby')lobby()})}
+// Jogada em andamento. Só vale para a vez atual (mesmo rev) e só com peças da mesa e de quem está jogando.
+function liveTable(){
+  const t=liveMsg?.rev===st.rev&&st.phase==='play'&&liveMsg.table;if(!Array.isArray(t)||!t.every(Array.isArray))return null;
+  const now=t.flat(),set=new Set(now),ok=new Set([...st.table.flat(),...st.hands[st.turn]]);
+  return set.size===now.length&&now.every(i=>ok.has(i))&&st.table.flat().every(i=>set.has(i))?t:null;
+}
+function onLive(v){
+  liveMsg=v;if(!st||me<0||!draft||st.phase!=='play')return;
+  if(st.turn!==me)return render();
+  // Quem recarregou a página no meio da própria vez recupera o que já tinha montado.
+  if(!liveSent.startsWith(st.rev+':')&&!hist.length&&!fromHand().length){const t=liveTable();if(t){draft=t.map(x=>[...x]);liveSent=st.rev+':'+JSON.stringify(draft);render()}}
+}
+async function sendLive(){
+  if(liveBusy||!store?.setLive||!mine())return;
+  const j=JSON.stringify(draft),k=st.rev+':'+j;
+  if(k===liveSent||!liveSent.startsWith(st.rev+':')&&j===JSON.stringify(st.table))return;
+  liveSent=k;liveBusy=true;try{await store.setLive({rev:st.rev,table:draft})}catch{}liveBusy=false;if(st&&draft)sendLive();
+}
+function attach(){store.game(onGame);store.live?.(onLive);store.seats(v=>{seats=v.filter(x=>x&&x.pid&&x.name).sort((a,b)=>a.at-b.at);if(!st||st.phase==='lobby')lobby()})}
 function nameOk(){const n=$('name').value.trim();if(!n){toast('Escreva seu nome primeiro.');$('name').focus();return null}mem.set('name',n);return n}
 async function guard(f){if(busy)return;busy=true;document.body.style.cursor='progress';try{await f()}catch(e){console.warn(e);toast(why(e),8000)}finally{busy=false;document.body.style.cursor='';if(st&&st.phase!=='lobby')render()}}
 
@@ -363,7 +383,8 @@ function status(){
   if(st.phase==='over')return'Rodada encerrada.';
   const p=st.players[st.turn],l=st.last,who=l.who<0?'':l.who===me?'Você':st.players[l.who].name;
   const did=l.did==='start'?'Peças distribuídas.':l.did==='draw'?`${who} comprou.`:l.did==='pass'?`${who} passou.`:`${who} baixou ${l.tiles.length} ${l.tiles.length>1?'peças':'peça'}.`;
-  if(st.turn!==me)return`${did} Vez de ${p.name}.`;
+  if(st.turn!==me){const t=liveTable();if(!t)return`${did} Vez de ${p.name}.`;
+    const k=t.flat().length-st.table.flat().length;return k?`${p.name} está jogando: ${k} ${k>1?'peças baixadas':'peça baixada'}.`:`${p.name} está mexendo na mesa.`}
   if(sel.length)return'Agora toque em “Novo jogo” ou num jogo da mesa.';
   const used=fromHand();
   if(!used.length)return`${did} Sua vez!`;
@@ -381,13 +402,13 @@ function fit(){
 addEventListener('resize',fit);document.fonts?.ready.then(fit);
 function render(){
   if(!st||me<0||!draft||st.phase==='lobby')return;
-  const my=mine(),used=fromHand(),hand=st.hands[me].filter(i=>!used.includes(i)),fresh=st.last.who!==me&&st.last.did==='play'?st.last.tiles:[],got=st.last.who===me&&st.last.did==='draw'?st.last.tiles:[];
+  const my=mine(),seen=st.turn!==me&&liveTable(),view=seen||draft,onT=new Set(st.table.flat()),used=view.flat().filter(i=>!onT.has(i)),hand=st.hands[me].filter(i=>!used.includes(i)),fresh=!seen&&st.last.who!==me&&st.last.did==='play'?st.last.tiles:[],got=st.last.who===me&&st.last.did==='draw'?st.last.tiles:[];
   const f=document.activeElement?.dataset?.t;
-  $('players').innerHTML=st.players.map((p,i)=>`<div class="pl ${st.phase==='play'&&i===st.turn?'on':''}"><b>${esc(i===me?'Você':p.name)}</b>${st.hands[i].length} peças</div>`).join('');
+  $('players').innerHTML=st.players.map((p,i)=>`<div class="pl ${st.phase==='play'&&i===st.turn?'on':''}"><b>${esc(i===me?'Você':p.name)}</b>${st.hands[i].length-(i===st.turn?used.length:0)} peças</div>`).join('');
   $('msg').textContent=status();
   document.title=my?'Sua vez! Rummikub':'Rummikub em família';
   $('table').className=sel.length?'can':'';
-  $('table').innerHTML=draft.map((s,k)=>`<div class="set ${check(s)?'':'bad'} ${my?'drop':''}" data-s="${k}">${tidy(s).map(i=>tile(i,(sel.includes(i)?'sel ':'')+(used.includes(i)||fresh.includes(i)?'new':''))).join('')}</div>`).join('')+(my?'<button id="new">Novo jogo</button>':draft.length?'':'<p style="margin:auto;opacity:.85">A mesa está vazia.</p>');
+  $('table').innerHTML=view.map((s,k)=>`<div class="set ${check(s)?'':'bad'} ${my?'drop':''}" data-s="${k}">${tidy(s).map(i=>tile(i,(sel.includes(i)?'sel ':'')+(used.includes(i)||fresh.includes(i)?'new':''))).join('')}</div>`).join('')+(my?'<button id="new">Novo jogo</button>':view.length?'':'<p style="margin:auto;opacity:.85">A mesa está vazia.</p>');
   hand.sort(sorted==='cor'?(a,b)=>col(a)-col(b)||num(a)-num(b):(a,b)=>isJ(a)-isJ(b)||num(a)-num(b)||a-b);
   $('hand').innerHTML=hand.map(i=>tile(i,(sel.includes(i)?'sel ':'')+(tips.includes(i)?'tip ':'')+(got.includes(i)?'new':''))).join('');
   $('sort').textContent=sorted==='cor'?'Ordenar números':'Ordenar cores';
@@ -396,7 +417,7 @@ function render(){
   $('hint').hidden=!my;const hw=hintWait();$('hint').disabled=hw>0;$('hint').textContent=hw?'Dica em '+hw:'Dica';$('hint').setAttribute('aria-label',hw?`Dica disponível em ${hw} ${hw>1?'jogadas suas':'jogada sua'}`:'Dica');
   $('draw').disabled=!my;$('draw').textContent=st.pool.length?`Comprar (${st.pool.length})`:'Passar a vez';
   $('end').disabled=!my||!used.length;
-  fit();
+  fit();sendLive();
   if(f!=null)document.querySelector(`#game [data-t="${f}"]`)?.focus({preventScroll:true});
 }
 function move(to){ // to: índice do jogo, 'new' ou 'hand'
